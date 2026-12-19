@@ -10,11 +10,10 @@ CSE553 course project. We take two-photon calcium-imaging videos of mouse cortex
 
 | File | What it contains |
 |---|---|
-| `neuro-mamba-unet-v5.ipynb` | **v5 run.** Full pipeline: data loading, preprocessing, split, three models (`summary_only`, `summary_temporal`, `stcnn3d`), training on 2 × T4 GPUs, post-processing selection, Neurofinder evaluation, active/silent analysis, activity traces. `summary_temporal` is the per-pixel state-space (S4D) temporal model. |
-| `neuro-strformer.ipynb` | **v6 run.** The same pipeline and settings, with a fourth model, **STFormer** (`stformer`). All four models are retrained here in one run, so this notebook gives the main like-for-like comparison. It also computes the "temporal ceiling" analysis. |
-| `neuro-suite2p-v2.ipynb` | **Suite2p baseline.** Runs Suite2p 1.1.0 with default settings on all 19 labelled Neurofinder recordings and scores them with a byte-identical copy of the main notebooks' scoring code (the notebook checks the SHA-256). It downloads the labelled series 03/04 recordings that our Kaggle copy lacks, reports results per recording, per lab and per split, and adds a fairness check: a threshold chosen on validation, and an oracle count-matched variant. |
+| `neuro-strformer.ipynb` | **All learned models.** Full pipeline: data loading, preprocessing, split, the four models (`summary_only`, **STFormer** (`stformer`), `summary_temporal`, `stcnn3d`) trained in one run on 2 × T4 GPUs, post-processing selection on validation, Neurofinder evaluation, active/silent analysis, the "temporal ceiling" analysis and activity traces. |
+| `neuro-suite2p-v2.ipynb` | **Suite2p baseline.** Runs Suite2p 1.1.0 with default settings on all 19 labelled Neurofinder recordings and scores them with a byte-identical copy of the model notebook's scoring code (the notebook checks the SHA-256). It downloads the labelled series 03/04 recordings that our Kaggle copy lacks, reports results per recording, per lab and per split, and adds a fairness check: a threshold chosen on validation, and an oracle count-matched variant. |
 
-Each model notebook is self-contained. Its Part I cells write a small Python package (`nfseg/`) with `%%writefile`, one module per cell (config, data, augmentation, models, training, evaluation, plotting). Part II runs the experiment. Everything is configured in one cell (II.0), and all outputs go to `/kaggle/working/outputs/`: figures (PNG + EPS), CSV tables, predicted ROIs in Neurofinder JSON format, activity traces, checkpoints and logs.
+The model notebook is self-contained. Its Part I cells write a small Python package (`nfseg/`) with `%%writefile`, one module per cell (config, data, augmentation, models, training, evaluation, plotting). Part II runs the experiment. Everything is configured in one cell (II.0), and all outputs go to `/kaggle/working/outputs/`: figures (PNG + EPS), CSV tables, predicted ROIs in Neurofinder JSON format, activity traces, checkpoints and logs.
 
 ---
 
@@ -30,7 +29,7 @@ We use the **Neurofinder** benchmark. Our copy had 25 recordings, 16 of them lab
 
 ### Train / validation / test split
 
-The split is deterministic (seed 2026) and identical for every model and both runs.
+The split is deterministic (seed 2026) and identical for every model.
 
 | Split | Recordings | Neurons | Labs | Used for |
 |---|---|---|---|---|
@@ -61,14 +60,14 @@ All learned models share the same **2D U-Net** (depth 4, 32 to 512 channels, Gro
 | Model | Input | Idea |
 |---|---|---|
 | `summary_only` | 3 summary images | Baseline and ablation control. A U-Net on summary images, as in UNet2DS (Klibisz et al., 2017). |
-| `summary_temporal` (v5) | summary images + each pixel's full 1,024-bin trace | A small per-pixel **S4D state-space** encoder (2 bidirectional layers, 31.9 k parameters) reads every pixel's trace plus its 3×3 and 7×7 neighbourhood means. Its 32 features scale the U-Net's last decoder layer through a gate that starts at "no change". Trained in 3 stages: encoder pre-training, gate warm-up, joint fine-tuning. |
-| **STFormer** (v6) | summary images + 64 "event frames" | The trained `summary_only` U-Net is **frozen**. A space-time transformer adds a residual to its output, and that residual starts at exactly zero. See below. |
+| `summary_temporal` | summary images + each pixel's full 1,024-bin trace | A small per-pixel **S4D state-space** encoder (2 bidirectional layers, 31.9 k parameters) reads every pixel's trace plus its 3×3 and 7×7 neighbourhood means. Its 32 features scale the U-Net's last decoder layer through a gate that starts at "no change". Trained in 3 stages: encoder pre-training, gate warm-up, joint fine-tuning. |
+| **STFormer** (proposed) | summary images + 64 "event frames" | The trained `summary_only` U-Net is **frozen**. A space-time transformer adds a residual to its output, and that residual starts at exactly zero. See below. |
 | `stcnn3d` | 64-bin video only | 3D convolutions over space and time, then the U-Net. In the spirit of STNeuroNet (Soltanian-Zadeh et al., 2019), not the authors' code. |
 | Suite2p 1.1.0 | raw video | Classical, unsupervised. Default detector (`sparsery`), registration, 12 px diameter, per-lab frame rate and indicator decay time, built-in classifier at P(cell) > 0.5. Nothing tuned on labels. |
 
 ### How STFormer works and why it is built this way
 
-Earlier runs of `summary_temporal` found more **active** neurons but lost **silent** ones. Fine-tuning the U-Net together with the temporal branch let it trade one for the other, and because about three quarters of neurons are silent, that trade cancelled the gain. STFormer is designed around that failure:
+`summary_temporal` finds active neurons more precisely than `summary_only` but loses **silent** ones (see the results below). Fine-tuning the U-Net together with the temporal branch lets it trade one for the other, and because about three quarters of neurons are silent, that trade cancels the gain. STFormer is designed around that failure:
 
 1. **Frozen spatial prior + zero-initialised residual.** `logit = U-Net(summary) + R(temporal features, U-Net logit, summary)`. The U-Net is frozen and the last layer of the residual head `R` starts at zero, so at epoch 0 the model *is* `summary_only` (both score 0.660 validation F1). It can only change a prediction where the temporal features give evidence. This is the "zero convolution on a frozen network" idea of ControlNet (Zhang et al., 2023).
 2. **Event frames.** The 1,024-bin video is cut into 64 segments. Each segment keeps two frames: the peak of a 3-bin moving average (where a transient is brightest) and the mean. A long recording becomes a short sequence of images in which a firing neuron shows up as a bright filled disk. This is similar to segment sampling in Temporal Segment Networks (Wang et al., 2016) and to the SNR frames of SUNS (Bao et al., 2021).
@@ -111,9 +110,9 @@ Common to all learned models:
 
 ## 5. Results
 
-The two notebooks are **separate training runs**, and each trains its own `summary_only`. Compare models only within a run. The v6 run is the main comparison because all four learned models were trained together in it.
+All four learned models were trained in one run with the same code, data, split, augmentation and seed; both temporal models start from the `summary_only` checkpoint of that run. Suite2p was run separately on the same recordings and scored with the same code.
 
-### Main comparison (v6 run + Suite2p)
+### Main comparison
 
 Neurofinder F1, mean ± s.d. over recordings (precision / recall in brackets):
 
@@ -126,16 +125,6 @@ Neurofinder F1, mean ± s.d. over recordings (precision / recall in brackets):
 | Suite2p (default, unsupervised) | 0.296 ± 0.121 (0.434 / 0.251) | 0.329 ± 0.227 (0.380 / 0.350) | **0.627 ± 0.055** (0.898 / 0.489) |
 
 ![F1 per split](figures/fig_f1_per_split.png)
-
-### v5 run
-
-| Model | Validation | Test, seen labs | Test, unseen lab |
-|---|---|---|---|
-| `summary_only` | 0.660 ± 0.030 | 0.668 ± 0.040 | 0.549 ± 0.032 |
-| `summary_temporal` (S4D) | **0.672 ± 0.022** | **0.681 ± 0.051** | 0.509 ± 0.013 |
-| `stcnn3d` | 0.569 ± 0.026 | 0.531 ± 0.075 | **0.558 ± 0.014** |
-
-In v5 the S4D model beat its own `summary_only` on validation and the seen-lab test but lost 0.040 F1 on the unseen lab. In the v6 replication, its gains on validation and the seen-lab test mostly disappeared.
 
 ### What the numbers say
 
